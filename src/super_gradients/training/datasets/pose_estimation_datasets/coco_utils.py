@@ -41,6 +41,7 @@ class KeypointsAnnotation:
     ann_keypoints: np.ndarray
     # ann_segmentations: np.ndarray
     ann_class_labels: Optional[np.ndarray] = None
+    ann_type_unclear: Optional[np.ndarray] = None
 
 
 def parse_coco_into_keypoints_annotations(
@@ -199,6 +200,10 @@ def parse_coco_into_multiclass_keypoints_annotations(
     ann_image_ids = np.array([annotation["image_id"] for annotation in coco["annotations"]], dtype=int)
     ann_category_ids = np.array([annotation["category_id"] for annotation in coco["annotations"]], dtype=int)
 
+    ann_type_unclear = np.array([annotation.get("type_unclear", False) for annotation in coco["annotations"]], dtype=bool)
+    if any(not isinstance(annotation.get("type_unclear", False), bool) for annotation in coco["annotations"]):
+        raise ValueError("type_unclear must be a boolean")
+
     # # Chess use-case: we don't use crowd annotations and segmentations; set all to False.
     # ann_iscrowd = np.zeros(len(coco["annotations"]), dtype=bool)
     # ann_segmentations = np.zeros(len(coco["annotations"]), dtype=np.object_)
@@ -238,6 +243,7 @@ def parse_coco_into_multiclass_keypoints_annotations(
             ann_keypoints=ann_keypoints[mask],
             # ann_segmentations=ann_segmentations[mask],
             ann_class_labels=np.array([category_id_to_index[cid] for cid in ann_category_ids[mask]], dtype=int),
+            ann_type_unclear=ann_type_unclear[mask],
         )
 
         if remove_duplicate_annotations:
@@ -256,6 +262,8 @@ def parse_coco_into_multiclass_keypoints_annotations(
             ann.ann_boxes_xyxy = ann.ann_boxes_xyxy[keep_mask]
             ann.ann_keypoints = ann.ann_keypoints[keep_mask]
             ann.ann_areas = ann.ann_areas[keep_mask]
+            ann.ann_class_labels = ann.ann_class_labels[keep_mask]
+            ann.ann_type_unclear = ann.ann_type_unclear[keep_mask]
             # ann.ann_segmentations = ann.ann_segmentations[keep_mask]
             # ann.ann_is_crowd = ann.ann_is_crowd[keep_mask]
 

@@ -105,6 +105,8 @@ class ChessYoloNASPoseCollateFN(YoloNASPoseCollateFN):
         all_board_piece_counts: List[Tensor] = []
 
         for sample in batch:
+            if np.any(getattr(sample, "type_unclear", None)):
+                raise ValueError("type_unclear training requires the native RF-DETR backend; SG type masking is not implemented")
             boxes, joints, class_labels = self._get_targets(sample)
             all_boxes.append(boxes)
             all_joints.append(joints)

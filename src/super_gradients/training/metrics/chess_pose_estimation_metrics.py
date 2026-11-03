@@ -73,6 +73,7 @@ class ChessPoseEstimationMetrics(Metric):
         piece_confidence_threshold: float = 0.05,
         piece_board_keypoint_threshold: float = 0.2,
         piece_image_size: Tuple[int, int] = (640, 480),
+        piece_score_mode: str = "objectness",
     ):
         """
         Compute the AP & AR metrics for pose estimation. By default, this class returns only AP and AR values.
@@ -122,6 +123,8 @@ class ChessPoseEstimationMetrics(Metric):
         :param piece_board_keypoint_threshold: The app's AppConfig.boardKeypointConfidenceThreshold.
         :param piece_image_size:          Model input (width, height); the app's homography works on keypoints
                                           normalized by it.
+        :param piece_score_mode:          Piece winner/AP/threshold score: objectness, objectness_type, or
+                                          objectness_type_color. Identity probabilities remain separate outputs.
 
         """
         super().__init__(dist_sync_on_step=False)
@@ -166,12 +169,16 @@ class ChessPoseEstimationMetrics(Metric):
         self.piece_confidence_threshold = piece_confidence_threshold
         self.piece_board_keypoint_threshold = piece_board_keypoint_threshold
         self.piece_image_size = tuple(piece_image_size)
+        if piece_score_mode not in ("objectness", "objectness_type", "objectness_type_color"):
+            raise ValueError(f"Unknown piece scoring mode: {piece_score_mode}")
+        self.piece_score_mode = piece_score_mode
         if piece_metrics:
             if num_joints != 9:
                 raise ValueError("Piece metrics require the nine chess board reference points")
             self.stats_names += ["Piece_mAP", "Piece_Color_Accuracy", "Piece_EndToEnd_Incorrect_Squares", "Piece_EndToEnd_Threshold"]
             self.stats_names += ["Piece_EndToEnd_Relaxed_Incorrect_Squares", "Piece_EndToEnd_Relaxed_Threshold"]
             self.stats_names += [f"Piece_AP/{name}" for name in PIECE_NAMES]
+            self.stats_names += ["Piece_Type_Unclear_Count", "Piece_EndToEnd_FullIdentity_Incorrect_Squares", "Piece_EndToEnd_FullIdentity_Threshold", "Piece_EndToEnd_Relaxed_FullIdentity_Incorrect_Squares", "Piece_EndToEnd_Relaxed_FullIdentity_Threshold"]
 
         self.greater_component_is_better = dict((k, True) for k in self.stats_names)
         if piece_metrics:
@@ -180,6 +187,9 @@ class ChessPoseEstimationMetrics(Metric):
             self.greater_component_is_better["Piece_EndToEnd_Threshold"] = False
             self.greater_component_is_better["Piece_EndToEnd_Relaxed_Incorrect_Squares"] = False
             self.greater_component_is_better["Piece_EndToEnd_Relaxed_Threshold"] = False
+            for name in self.stats_names:
+                if "FullIdentity" in name or name == "Piece_Type_Unclear_Count":
+                    self.greater_component_is_better[name] = False
 
         if oks_sigmas is None:
             if num_joints == 17:
@@ -209,6 +219,7 @@ class ChessPoseEstimationMetrics(Metric):
         self.add_state("piece_predictions", default=[], dist_reduce_fx=None)
         self.add_state("piece_confusions", default=[], dist_reduce_fx=None)
         self.add_state("piece_color_counts", default=[], dist_reduce_fx=None)
+        self.add_state("piece_type_unclear_counts", default=[], dist_reduce_fx=None)
         self.add_state("piece_end_to_end_frames", default=[], dist_reduce_fx=None)
         self.add_state("piece_end_to_end_relaxed_frames", default=[], dist_reduce_fx=None)
 
@@ -270,6 +281,15 @@ class ChessPoseEstimationMetrics(Metric):
         """
         class_scores, pose_coords, pose_scores = (x.detach().float().cpu().numpy() for x in preds[0][1:4])
         objectness = preds[0][4].detach().float().cpu().numpy() if len(preds[0]) == 7 else None
+        if self.piece_score_mode != "objectness":
+            if objectness is None:
+                raise ValueError("Piece score products require separate objectness/type/color outputs")
+            # Weight before either annotated-geometry or predicted-geometry square selection.
+            types = preds[0][5].detach().float().cpu().numpy()
+            objectness = objectness * types.max(axis=-1, keepdims=True)
+            if self.piece_score_mode == "objectness_type_color":
+                colors = preds[0][6].detach().float().cpu().numpy()
+                objectness = objectness * colors.max(axis=-1, keepdims=True)
         for i, sample in enumerate(gt_samples):
             joints, labels = np.asarray(sample.joints), np.asarray(sample.labels).reshape(-1)
             homography = annotated_board_homography(joints, labels, self.piece_image_size)
@@ -278,7 +298,12 @@ class ChessPoseEstimationMetrics(Metric):
             truth = annotated_squares(joints, labels, self.piece_image_size, homography=homography)
             readings = square_readings(class_scores[i], pose_coords[i], homography, self.piece_image_size,
                                        objectness=None if objectness is None else objectness[i])
-            per_class, _ = match_squares(readings, truth)
+            flags = getattr(sample, "type_unclear", None)
+            unclear = set()
+            if flags is not None and np.any(flags):
+                unclear = set(annotated_squares(joints[np.asarray(flags, dtype=bool)], labels[np.asarray(flags, dtype=bool)], self.piece_image_size, homography=homography))
+            self.piece_type_unclear_counts.append(len(unclear))
+            per_class, _ = match_squares(readings, truth, unclear)
             for cls, (matched, scores, targets) in per_class.items():
                 matched = torch.from_numpy(matched).view(-1, 1)
                 self.piece_predictions.append((cls, matched, torch.zeros_like(matched), torch.from_numpy(scores), targets))
@@ -295,15 +320,15 @@ class ChessPoseEstimationMetrics(Metric):
                 piece_confidence_threshold=0.0,
                 objectness=None if objectness is None else objectness[i],
             )
-            self.piece_end_to_end_frames.append((app_readings, truth))
+            self.piece_end_to_end_frames.append((app_readings, truth, unclear))
             # Relaxed: a board read turned 180 degrees, judged by its geometry, has its squares turned back.
             predicted = app_board_homography(
                 class_scores[i], pose_coords[i], pose_scores[i], self.piece_image_size, self.piece_confidence_threshold, self.piece_board_keypoint_threshold
             )
             relaxed = rotate_readings_180(app_readings) if board_rotated_180(predicted, homography) else app_readings
-            self.piece_end_to_end_relaxed_frames.append((relaxed, truth))
+            self.piece_end_to_end_relaxed_frames.append((relaxed, truth, unclear))
             fixed_readings = {s: reading for s, reading in app_readings.items() if reading[1] >= self.piece_confidence_threshold}
-            _, confusion = match_squares(fixed_readings, truth)
+            _, confusion = match_squares(fixed_readings, truth, unclear)
             self.piece_confusions.append(confusion)
 
     def piece_confusion_matrix(self) -> np.ndarray:
@@ -524,6 +549,7 @@ class ChessPoseEstimationMetrics(Metric):
                 "piece_predictions",
                 "piece_confusions",
                 "piece_color_counts",
+                "piece_type_unclear_counts",
                 "piece_end_to_end_frames",
                 "piece_end_to_end_relaxed_frames",
             ):
@@ -627,6 +653,11 @@ class ChessPoseEstimationMetrics(Metric):
             errors, threshold = tune_piece_threshold(self.piece_end_to_end_relaxed_frames)
             metrics["Piece_EndToEnd_Relaxed_Incorrect_Squares"] = errors
             metrics["Piece_EndToEnd_Relaxed_Threshold"] = threshold
+            metrics["Piece_Type_Unclear_Count"] = sum(self.piece_type_unclear_counts)
+            for label, frames in (("", self.piece_end_to_end_frames), ("Relaxed_", self.piece_end_to_end_relaxed_frames)):
+                full_errors, full_threshold = tune_piece_threshold([frame[:2] for frame in frames])
+                metrics[f"Piece_EndToEnd_{label}FullIdentity_Incorrect_Squares"] = full_errors
+                metrics[f"Piece_EndToEnd_{label}FullIdentity_Threshold"] = full_threshold
 
         # Trainer zips computed values with component_names; insertion order must agree.
         return {name: metrics[name] for name in self.component_names}

@@ -165,6 +165,7 @@ class ChessPoseEstimationDataset(AbstractPoseEstimationDataset):
         return ChessPoseEstimationSample(
             image=orig_image, mask=mask, joints=gt_joints, areas=gt_areas, labels=gt_class_id, bboxes_xywh=gt_bboxes_xywh,
             additional_samples=None, board_piece_counts=self.board_piece_counts[index].copy(),
+            type_unclear=ann.ann_type_unclear.copy() if ann.ann_type_unclear is not None else np.zeros(len(gt_class_id), dtype=bool),
         )
 
     def _read_image(self, ann) -> Tuple[np.ndarray, Tuple[float, float]]:

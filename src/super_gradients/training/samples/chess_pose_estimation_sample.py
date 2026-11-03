@@ -20,8 +20,12 @@ class ChessPoseEstimationSample(PoseEstimationSample):
     # Original annotation-space count, per instance; -1 means unknown/not a board.
     # Geometry and piece filtering must never change a board's eligibility.
     board_piece_counts: Optional[np.ndarray] = None
+    # Original identity stays in labels; this masks only direct type supervision.
+    type_unclear: Optional[np.ndarray] = None
 
     def filter_by_mask(self, mask):
+        if self.type_unclear is not None:
+            self.type_unclear = self.type_unclear[mask]
         if self.board_piece_counts is not None:
             self.board_piece_counts = self.board_piece_counts[mask]
         return super().filter_by_mask(mask)

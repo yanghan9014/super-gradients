@@ -2,15 +2,17 @@
 
 The chess pose recipe uses:
 
-1. Board-aware random framing of a 4:3 window. The full-resolution photo is shrunk once,
-   by area averaging, to the output scale; the window itself is cut in step 3.
+1. Random framing of a 4:3 window that preserves every initially in-frame annotated
+   board and piece point with a sampled one-to-two-square margin. Downscale a large
+   source by area averaging; the window itself is cut in step 3. Zoom-in does not
+   enlarge the source image first.
 2. Brightness, contrast and HSV (blur, noise and JPEG compression are currently disabled).
 3. Combined rotation, shear, and optional perspective distortion, warped together with the
    framing cut in one cubic resample to 640 x 480 with black padding.
 4. Normalization and removal of empty/small instances.
 
-So each training image is resampled twice in total: one area shrink and one near-1x cubic
-warp. Previously a half-size JPEG decode, an area shrink and two bilinear warps made
+Downscaling uses one area shrink and one near-1x cubic warp; enlargement uses the
+final cubic warp directly. Previously a half-size JPEG decode, an area shrink and two bilinear warps made
 training images about 2.7x softer (Laplacian variance) than this.
 
 Framing before geometry prevents rotation from clipping a board against the original
@@ -22,20 +24,32 @@ shear up to 5 degrees on each axis, and inward corner perspective distortion up 
 15% with probability 0.5. It composes the matrices and checks the final coordinates
 before rendering one image warp. There is no extra random scaling or translation.
 
-Each board must retain at least 75% of its initially in-frame annotated landmarks, rounded up,
-and at least four when four were present. Thus a complete nine-point board may move
-two landmarks beyond the canvas while retaining their supervision; an already partial
-board is assessed against its in-frame annotated landmarks.
-Missing/unannotated points are never made valid. The check is per board, not
-an aggregate across multiple boards. Samples with no visible board are unconstrained.
+New recipes set `margin_squares_range: [1, 2]`. Sample the margin uniformly and
+project a square neighborhood around every initially in-frame annotated point
+through the board homography, including pieces outside the board and known occluded
+pieces. Near a projection horizon, use the average projected square size instead.
+Crop width is uniform from the tightest safe enclosing 4:3 window to the full-context
+width, `max(source_width, source_height * 4/3)`, or the tight width if that is larger.
+Sample crop position uniformly over the feasible intervals, preferring positions
+inside the source when possible. This one continuous distribution includes close
+and wide views without separate crop modes. Points at source edges can prevent
+zoom-in: retain full context and pad for margin the source lacks. Without usable
+board geometry, retain the full source view instead of inventing square units.
 
-Candidates that exceed the clipping limit are resampled, up to 20 attempts. If all
+The entire projected margin boundary must remain inside the output after geometry,
+so all initially in-frame known points remain inside as well. Missing points stay
+missing, and pre-existing off-image board annotations do not constrain framing.
+Frozen crops without `margin_squares_range` keep the legacy floor at the largest
+inscribed 4:3 window and the geometry rule retaining at least 75% of each board's
+initially in-frame points (and at least four where present).
+
+Candidates that violate the point/margin guard are resampled, up to 20 attempts. If all
 fail, geometry is the identity. This intentionally makes the accepted angle and
 perspective distributions depend on the framing; it does not shrink the board to
 fit a rejected angle. The limits and attempt count are recipe parameters.
 
 Validation uses `KeypointsBoardFocusLetterbox`: resize the entire image proportionally
-(area averaging) to fit 640 x 480, then center with black padding on only one axis (or
+(area averaging for shrink, bilinear for enlargement) to fit 640 x 480, then center with black padding on only one axis (or
 none for a 4:3 image). Opposite padding widths differ by at most one pixel.
 
 The exception is a board the app would refuse as too small: its a1-a8-h8-h1 outline
@@ -115,11 +129,12 @@ The image-only wrapper leaves annotations untouched and rejects geometric transf
 Changing this recipe affects future runs; it does not alter an existing run's
 resolved configuration.
 
-The crop retains its existing size policy: it never zooms in beyond the largest
-inscribed 4:3 window. Naturally small boards and already incomplete source boards
-remain possible. Because of that policy, the shrink in step 1 discards no detail the
-network sees; it also means appearance augmentation runs on a small image. Pixel-sized
-blur/noise acts at the output scale, so its apparent strength does not depend on the source.
+The new crop can enlarge naturally small boards, including in native 640 x 480
+sources. Appearance runs on the area-shrunk source for downscaling, or the original
+source for enlargement; the final cubic warp performs the zoom. Pixel-sized blur/noise
+remains disabled. YOLO and RF-DETR share these exact transforms. RF-DETR's new
+`input_resize: shared` adapter keeps their 640 x 480 result; legacy frozen RF configs
+retain their extra 576 x 576 bilinear resize.
 
 Piece boxes are rebuilt at load: each becomes the image extent of one board square
 centred on the piece, using the homography from the board's annotated landmarks. The

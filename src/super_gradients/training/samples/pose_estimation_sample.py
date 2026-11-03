@@ -47,6 +47,10 @@ class PoseEstimationSample:
     # Chess board flags denote known coordinates, including inferred off-image
     # landmarks. Pieces and ordinary pose datasets retain image-boundary masking.
     preserve_out_of_frame_board_annotations: bool = False
+    # Deferred zoom is composed into the final cubic warp, without enlarging the whole photo.
+    pending_crop_scale: Tuple[float, float] = (1.0, 1.0)
+    # Sampled square-margin boundary in output coordinates, checked by the geometry transform.
+    geometry_guard_points: Optional[np.ndarray] = None
 
     @classmethod
     def compute_area_of_joints_bounding_box(cls, joints) -> np.ndarray:

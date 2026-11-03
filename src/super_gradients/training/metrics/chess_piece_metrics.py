@@ -184,24 +184,27 @@ def annotated_squares(joints: np.ndarray, labels: np.ndarray, image_size: Tuple[
     return {square: int(labels[i]) for i, square in zip(pieces, squares) if square is not None}
 
 
-def match_squares(readings: Dict[int, Tuple[int, float]], truth: Dict[int, int]) -> Tuple[Dict[int, Tuple[np.ndarray, np.ndarray, int]], np.ndarray]:
+def match_squares(readings: Dict[int, Tuple[int, float]], truth: Dict[int, int], type_unclear=()) -> Tuple[Dict[int, Tuple[np.ndarray, np.ndarray, int]], np.ndarray]:
     """Per-class (matched, scores, number of annotated pieces) for AP/AR, and a 13x13 confusion matrix.
 
     A reading is a true positive when its square holds an annotated piece of the same class.
     Each square has one reading, so matches are one-to-one. Confusion rows are the annotated
     content of a square and columns the reading, with the last index meaning an empty square.
     """
+    type_unclear = set(type_unclear)
     per_class = {}
     for cls in range(NUM_PIECE_CLASSES):
-        squares = [s for s, (c, _) in readings.items() if c == cls]
+        squares = [s for s, (c, _) in readings.items() if c == cls and s not in type_unclear]
         matched = np.array([truth.get(s) == cls for s in squares], dtype=bool)
         scores = np.array([readings[s][1] for s in squares], dtype=np.float32)
-        targets = sum(1 for c in truth.values() if c == cls)
+        targets = sum(1 for s, c in truth.items() if c == cls and s not in type_unclear)
         if len(squares) or targets:
             per_class[cls] = (matched, scores, targets)
     confusion = np.zeros((NUM_PIECE_CLASSES + 1, NUM_PIECE_CLASSES + 1), dtype=np.int64)
     # Include true empty squares so the empty row measures phantom rates, not their composition.
     for square in range(64):
+        if square in type_unclear:
+            continue
         confusion[truth.get(square, EMPTY), readings[square][0] if square in readings else EMPTY] += 1
     return per_class, confusion
 
@@ -227,6 +230,17 @@ def piece_average_precision(matched, scores, targets, recall_thresholds):
     return float(np.r_[precision, 0.0][indices].mean())
 
 
+def piece_label_matches(expected, predicted, type_unclear=False):
+    """Unknown type still requires a present piece with the annotated color."""
+    if expected == predicted:
+        return True
+    if not type_unclear or expected is None or predicted is None:
+        return False
+    if isinstance(expected, str) and isinstance(predicted, str):
+        return expected in "BKNPQRbknpqr" and predicted in "BKNPQRbknpqr" and expected.isupper() == predicted.isupper()
+    return 0 <= expected < 12 and 0 <= predicted < 12 and expected // 6 == predicted // 6
+
+
 def tune_piece_threshold(frames):
     """Return (incorrect squares/frame, threshold) for cached (readings, truth) pairs.
 
@@ -237,13 +251,15 @@ def tune_piece_threshold(frames):
     """
     if not frames:
         return -1.0, -1.0
-    errors = sum(len(truth) for _, truth in frames)  # All readings initially rejected.
+    errors = sum(len(frame[1]) for frame in frames)  # All readings initially rejected.
     events = []
-    for readings, truth in frames:
+    for frame in frames:
+        readings, truth = frame[:2]
+        type_unclear = frame[2] if len(frame) > 2 else ()
         for square, (cls, score) in readings.items():
             # Accepting a correct piece fixes one miss; a wrong class leaves one error;
             # accepting a phantom adds one error.
-            delta = -1 if truth.get(square) == cls else int(square not in truth)
+            delta = -1 if piece_label_matches(truth.get(square), cls, square in type_unclear) else int(square not in truth)
             events.append((score, delta))
     best_errors, best_threshold = float("inf"), 1.0
     if not events or max(score for score, _ in events) < 1.0:

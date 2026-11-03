@@ -16,7 +16,9 @@ class KeypointsBoardSafeGeometry(KeypointsRandomPerspectiveTransform):
 
     Place after KeypointsBoardFramedCrop. Candidates are checked using coordinates only;
     the accepted affine/perspective matrix is rendered once by the parent transform.
-    Each board retains at least ceil(min_retained_fraction * initially visible points),
+    When the crop supplies geometry_guard_points, preserve its entire sampled square
+    margin around every initially in-frame annotated point, including pieces. Otherwise
+    retain the legacy rule: each board retains at least ceil(min_retained_fraction * initially visible points),
     and at least min_visible_keypoints where the input contains that many. Pre-existing
     unannotated landmarks remain unannotated. If no candidate passes, use the identity.
     This clipping guard limits lost image context; the sample's annotation policy
@@ -80,6 +82,9 @@ class KeypointsBoardSafeGeometry(KeypointsRandomPerspectiveTransform):
         img = sample.image
         height, width = img.shape[:2]
         board_points = []
+        guard = getattr(sample, "geometry_guard_points", None)
+        known = (sample.joints[..., 2] > 0) & self._inside(sample.joints[..., :2], width, height)
+        known_points = sample.joints[..., :2][known].astype(np.float64)
         if sample.labels is not None:
             for joints, label in zip(sample.joints, sample.labels):
                 if label == self.board_class_id:
@@ -89,7 +94,19 @@ class KeypointsBoardSafeGeometry(KeypointsRandomPerspectiveTransform):
         corners = np.float32([[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]])
         for _ in range(self.max_attempts):
             matrix = self._sample_matrix(img, distortion_scales)
-            if all(self._retains_board(points, matrix, width, height) for points in board_points):
+            if guard is not None:
+                homogeneous = np.column_stack([guard, np.ones(len(guard))]) @ matrix.T
+                # Reject horizon crossings as well as points or their margin leaving the canvas.
+                denominator = homogeneous[:, 2]
+                safe = np.isfinite(homogeneous).all() and (denominator > 1e-8).all()
+                if safe:
+                    projected = homogeneous[:, :2] / denominator[:, None]
+                    safe = (projected >= -1e-4).all() and (projected <= [width + 1e-4, height + 1e-4]).all()
+                    if safe and len(known_points):
+                        safe = self._inside(cv2.perspectiveTransform(known_points[None], matrix)[0], width, height).all()
+            else:
+                safe = all(self._retains_board(points, matrix, width, height) for points in board_points)
+            if safe:
                 return matrix, corners, cv2.perspectiveTransform(corners[None], matrix)[0]
         return np.eye(3), corners, corners.copy()
 
@@ -104,21 +121,24 @@ class KeypointsBoardSafeGeometry(KeypointsRandomPerspectiveTransform):
             return super().apply_to_sample(sample)
         left, top, width, height = sample.pending_crop
         random.random()  # The parent's probability draw (prob is 1), so random sequences match the uncut path.
-        canvas = SimpleNamespace(image=np.broadcast_to(np.uint8(0), (height, width)), joints=sample.joints, labels=sample.labels)
+        canvas = SimpleNamespace(image=np.broadcast_to(np.uint8(0), (height, width)), joints=sample.joints, labels=sample.labels,
+                                 geometry_guard_points=sample.geometry_guard_points)
         matrix, _, corners = self._get_sample_matrix(canvas, self._distortion_scales())
         interpolation = random.choice(self.interpolation_mode)
-        warp = matrix @ np.array([[1, 0, -left], [0, 1, -top], [0, 0, 1]])
+        sx, sy = sample.pending_crop_scale
+        warp = matrix @ np.array([[sx, 0, -left * sx], [0, sy, -top * sy], [0, 0, 1]])
 
         pad = tuple(self.image_pad_value) if isinstance(self.image_pad_value, Iterable) else (self.image_pad_value,) * sample.image.shape[-1]
         image = cv2.warpPerspective(sample.image, warp, (width, height), flags=interpolation, borderMode=cv2.BORDER_CONSTANT, borderValue=pad)
         mask = cv2.warpPerspective(sample.mask, warp, (width, height), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=self.mask_pad_value)
         inside = np.zeros(sample.image.shape[:2], dtype=np.uint8)
-        inside[max(round(top), 0) : round(top) + height, max(round(left), 0) : round(left) + width] = 1
+        inside[max(round(top), 0) : max(0, round(top + height / sy)), max(round(left), 0) : max(0, round(left + width / sx))] = 1
         outside = cv2.warpPerspective(inside, warp, (width, height), flags=cv2.INTER_NEAREST) == 0
         image[outside] = pad
         mask[outside] = self.mask_pad_value
 
         sample.image, sample.mask, sample.pending_crop = image, mask, None
+        sample.pending_crop_scale = (1.0, 1.0)
         self._apply_to_annotations(sample, matrix, width, height, corners)
         return sample.sanitize_sample()
 

@@ -34,8 +34,7 @@ train_dataset_params:
         output_width: ${dataset_params.image_width}
         randomize: True
         preserve_out_of_frame_board_annotations: True
-        max_board_fraction: 0.85
-        min_board_fraction: 0.5
+        margin_squares_range: [1.0, 2.0]
         image_pad_value: [0, 0, 0]
         mask_pad_value: 1
         defer_crop: True
@@ -66,7 +65,7 @@ train_dataset_params:
     #           quality_upper: 95
     #           p: 0.2
 
-    # Check the combined geometry before warping: allow modest clipping, never most of a board.
+    # Preserve every originally in-frame annotated point and the crop's sampled square margin.
     # Also cuts the framed crop's window, in one cubic warp (interpolation_mode 2 = cv2.INTER_CUBIC).
     - KeypointsBoardSafeGeometry:
         max_rotation: 90

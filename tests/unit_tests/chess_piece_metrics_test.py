@@ -108,12 +108,12 @@ def test_matching_and_confusion():
     assert confusion[EMPTY, EMPTY] == 60
 
 
-def make_metric():
+def make_metric(**kwargs):
     def no_poses(outputs):
         empty = SimpleNamespace(poses=np.zeros((0, 9, 2)), scores=np.zeros((0, 13)), pose_scores=np.zeros((0, 9)))
         return [empty] * len(outputs[0][1])
 
-    return ChessPoseEstimationMetrics(post_prediction_callback=no_poses, num_joints=9, oks_sigmas=[0.5] * 9, board_class_id=12, piece_metrics=True)
+    return ChessPoseEstimationMetrics(post_prediction_callback=no_poses, num_joints=9, oks_sigmas=[0.5] * 9, board_class_id=12, piece_metrics=True, **kwargs)
 
 
 def update(metric, raw, pieces):
@@ -121,6 +121,38 @@ def update(metric, raw, pieces):
     joints, labels = annotation(pieces)
     sample = SimpleNamespace(joints=joints, labels=labels, bboxes_xywh=np.tile([0, 0, 10, 10], (len(labels), 1)), areas=np.full(len(labels), 100.0))
     metric.update(preds=((torch.zeros(1, len(scores[0]), 4), scores, coords, point_scores),), target=None, gt_samples=[sample])
+
+
+@pytest.mark.parametrize("mode", ["objectness", "objectness_type", "objectness_type_color"])
+def test_factorized_score_changes_square_winner_before_map_and_threshold_tuning(mode):
+    scores, coords, point_scores = raw_outputs(pieces=[(0, 0.18, "e4"), (1, 0.76, "e4")])
+    presence = torch.tensor([[[0.0], [0.9], [0.8]]])
+    types = torch.tensor([[[0.0] * 6, [0.2, 0.16, 0.16, 0.16, 0.16, 0.16], [0.01, 0.95, 0.01, 0.01, 0.01, 0.01]]])
+    colors = torch.tensor([[[0.0, 0.0], [1.0, 0.0], [0.96, 0.04]]])
+    raw = (torch.zeros(1, 3, 4), *(torch.from_numpy(x)[None] for x in (scores, coords, point_scores)), presence, types, colors)
+    original = [x.clone() for x in raw]
+    joints, labels = annotation([(1, "e4")])
+    sample = SimpleNamespace(joints=joints, labels=labels, bboxes_xywh=np.tile([0, 0, 10, 10], (2, 1)), areas=np.full(2, 100.0))
+    metric = make_metric(piece_score_mode=mode)
+    metric.update((raw,), target=None, gt_samples=[sample])
+    result = metric.compute()
+    expected_correct = mode != "objectness"
+    assert result["Piece_mAP"] == int(expected_correct)
+    assert result["Piece_EndToEnd_Incorrect_Squares"] == int(not expected_correct)
+    assert result["Piece_EndToEnd_Relaxed_Incorrect_Squares"] == int(not expected_correct)
+    if expected_correct:
+        expected_score = 0.8 * 0.95 * (0.96 if mode == "objectness_type_color" else 1)
+        assert result["Piece_EndToEnd_Threshold"] == pytest.approx(expected_score)
+    assert result["Piece_Color_Accuracy"] == 1
+    for actual, before in zip(raw, original):
+        torch.testing.assert_close(actual, before)
+
+
+def test_piece_product_scoring_rejects_missing_identity_outputs_and_invalid_mode():
+    with pytest.raises(ValueError, match="separate"):
+        update(make_metric(piece_score_mode="objectness_type"), raw_outputs(pieces=[(3, 0.9, "e4")]), [(3, "e4")])
+    with pytest.raises(ValueError, match="Unknown piece scoring mode"):
+        make_metric(piece_score_mode="typo")
 
 
 def test_metric_reports_macro_ap_color_and_keeps_confusion_until_reset():
@@ -325,6 +357,7 @@ def test_distributed_states_produce_global_ap_color_and_threshold(monkeypatch):
             "piece_predictions",
             "piece_confusions",
             "piece_color_counts",
+            "piece_type_unclear_counts",
             "piece_end_to_end_frames",
             "piece_end_to_end_relaxed_frames",
         )
@@ -339,3 +372,23 @@ def test_distributed_states_produce_global_ap_color_and_threshold(monkeypatch):
     left.is_distributed = False
     assert left.compute() == pytest.approx(combined.compute())
     assert np.array_equal(left.piece_confusion_matrix(), combined.piece_confusion_matrix())
+
+
+@pytest.mark.parametrize("predicted,errors,color", [(2,0,1),(8,1,0),(None,1,-1)])
+def test_unclear_type_metrics_keep_presence_color_and_full_identity(predicted, errors, color):
+    raw = raw_outputs(pieces=[] if predicted is None else [(predicted,.8,"e4")])
+    scores, coords, point_scores = (torch.from_numpy(x)[None] for x in raw)
+    joints, labels = annotation([(3,"e4")])
+    sample = SimpleNamespace(joints=joints,labels=labels,type_unclear=np.array([False,True]),bboxes_xywh=np.tile([0,0,10,10],(2,1)),areas=np.full(2,100.))
+    metric=make_metric()
+    metric.update(preds=((torch.zeros(1,len(scores[0]),4),scores,coords,point_scores),),target=None,gt_samples=[sample])
+    result=metric.compute()
+    assert result["Piece_EndToEnd_Incorrect_Squares"] == errors
+    assert result["Piece_EndToEnd_Relaxed_Incorrect_Squares"] == errors
+    assert result["Piece_EndToEnd_FullIdentity_Incorrect_Squares"] == 1
+    assert result["Piece_Type_Unclear_Count"] == 1
+    assert result["Piece_Color_Accuracy"] == color
+    assert result["Piece_mAP"] == -1
+    assert metric.piece_confusion_matrix().sum()==63
+    metric.reset()
+    assert metric.piece_type_unclear_counts == []
