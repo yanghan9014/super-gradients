@@ -1923,7 +1923,14 @@ class Trainer:
             validate_run_id(ckpt_root_dir=self.ckpt_root_dir, experiment_name=self.experiment_name, run_id=run_id)
             logger.info(f"Resuming training from `run_id={run_id}`")
 
-        self.checkpoints_dir_path = get_checkpoints_dir_path(ckpt_root_dir=self.ckpt_root_dir, experiment_name=self.experiment_name, run_id=run_id)
+        # The owning ChessVision runner assigns one RUN_ ID before preparation.
+        # This only changes output placement; run_id retains its resume semantics.
+        output_dir = core_utils.get_param(self.training_params, "run_output_dir", None)
+        if output_dir is not None:
+            self.checkpoints_dir_path = os.path.abspath(os.path.expanduser(output_dir))
+            os.makedirs(self.checkpoints_dir_path, exist_ok=True)
+        else:
+            self.checkpoints_dir_path = get_checkpoints_dir_path(ckpt_root_dir=self.ckpt_root_dir, experiment_name=self.experiment_name, run_id=run_id)
         logger.info(f"Checkpoints directory: {self.checkpoints_dir_path}")
 
         with wait_for_the_master(get_local_rank()):
