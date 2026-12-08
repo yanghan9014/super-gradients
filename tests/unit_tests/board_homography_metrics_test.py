@@ -27,7 +27,7 @@ def board_points(homography=AFFINE_BOARD, shift=(0, 0)):
     return project(BOARD_REFERENCE_POINTS - np.asarray(shift), homography)
 
 
-def matches(predictions, targets=None, visibility=None, point_scores=None, scores=None, tolerance=0.25, top_k=50):
+def matches(predictions, targets=None, visibility=None, point_scores=None, scores=None, tolerance=0.25, top_k=50, **kwargs):
     predictions = np.asarray(predictions).reshape(-1, 9, 2)
     targets = np.asarray([board_points()] if targets is None else targets).reshape(-1, 9, 2)
     return compute_board_homography_matching(
@@ -38,6 +38,7 @@ def matches(predictions, targets=None, visibility=None, point_scores=None, score
         tolerance=tolerance,
         top_k=top_k,
         predicted_pose_scores=None if point_scores is None else torch.tensor(point_scores),
+        **kwargs,
     )
 
 
@@ -102,6 +103,54 @@ def test_relaxed_accepts_only_whole_board_180_degree_relabelling():
     strict, relaxed = matches([project(rotated_90, PERSPECTIVE_BOARD)], [target])
     assert not strict.preds_matched.item()
     assert not relaxed.preds_matched.item()
+
+
+@pytest.mark.parametrize("turns", range(4))
+@pytest.mark.parametrize("homography", [AFFINE_BOARD, PERSPECTIVE_BOARD])
+def test_four_rotations_preserve_existing_metrics_and_accept_quarter_turns(turns, homography):
+    coords = BOARD_REFERENCE_POINTS.copy()
+    for _ in range(turns):
+        coords = np.column_stack((8 - coords[:, 1], coords[:, 0]))
+    predictions, targets = [project(coords, homography)], [board_points(homography)]
+    legacy = matches(predictions, targets)
+    expanded = matches(predictions, targets, include_four_rotations=True)
+    for old, new in zip(legacy, expanded[:2]):
+        assert torch.equal(old.preds_matched, new.preds_matched)
+        assert torch.equal(old.preds_scores, new.preds_scores)
+    assert expanded[0].preds_matched.item() == (turns == 0)
+    assert expanded[1].preds_matched.item() == (turns % 2 == 0)
+    assert expanded[2].preds_matched.item()
+
+
+@pytest.mark.parametrize("shift,expected", [(0.25, True), (0.251, False)])
+def test_four_rotations_keep_quarter_square_tolerance(shift, expected):
+    coords = BOARD_REFERENCE_POINTS - [shift, 0]
+    coords = np.column_stack((8 - coords[:, 1], coords[:, 0]))
+    result = matches([project(coords, AFFINE_BOARD)], include_four_rotations=True)
+    assert result[2].preds_matched.item() == expected
+
+
+def test_four_rotations_reject_reflections_and_inconsistent_geometry():
+    reflected = BOARD_REFERENCE_POINTS.copy()
+    reflected[:, 0] = 8 - reflected[:, 0]
+    stretched = BOARD_REFERENCE_POINTS / [1.1, 1]
+    for coords in (reflected, stretched):
+        assert not matches([project(coords, PERSPECTIVE_BOARD)], [board_points(PERSPECTIVE_BOARD)], include_four_rotations=True)[2].preds_matched.item()
+    assert not matches([np.zeros((9, 2))], include_four_rotations=True)[2].preds_matched.item()
+    assert not matches([board_points()], visibility=[[1, 1, 1, 0, 0, 0, 0, 0, 0]], include_four_rotations=True)[2].preds_matched.item()
+
+
+def test_four_rotation_aggregate_counts_missing_boards_and_resets():
+    metric = make_metric()
+    rotated = np.column_stack((8 - BOARD_REFERENCE_POINTS[:, 1], BOARD_REFERENCE_POINTS[:, 0]))
+    update_metric(metric, [project(rotated, AFFINE_BOARD)])
+    update_metric(metric, [])
+    result = metric.compute()
+    assert result["Board_AR"] == result["Board_Relaxed_AR"] == 0
+    assert result["Board_Four_Rotation_AR"] == 0.5
+    metric.reset()
+    assert not metric.board_four_rotation_predictions
+    assert metric.compute()["Board_Four_Rotation_AR"] == -1
 
 
 @pytest.mark.parametrize("invalid", [np.zeros((9, 2)), np.full((9, 2), np.nan), np.full((9, 2), np.inf), np.tile(np.arange(9)[:, None], (1, 2))])
@@ -276,6 +325,7 @@ def test_distributed_sync_includes_both_board_states():
     with patch("torch.distributed.all_gather_object", side_effect=gather):
         metric._sync_dist()
     assert len(metric.predictions) == len(metric.board_predictions) == len(metric.board_relaxed_predictions) == 2
+    assert len(metric.board_four_rotation_predictions) == 2
 
 
 @pytest.mark.parametrize("tolerance", [0, -0.1, float("inf"), float("nan")])

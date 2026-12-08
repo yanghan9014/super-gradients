@@ -354,12 +354,14 @@ def test_distributed_states_produce_global_ap_color_and_threshold(monkeypatch):
             "predictions",
             "board_predictions",
             "board_relaxed_predictions",
+            "board_four_rotation_predictions",
             "piece_predictions",
             "piece_confusions",
             "piece_color_counts",
             "piece_type_unclear_counts",
             "piece_end_to_end_frames",
             "piece_end_to_end_relaxed_frames",
+            "piece_end_to_end_four_rotation_frames",
         )
     )
 
@@ -392,3 +394,30 @@ def test_unclear_type_metrics_keep_presence_color_and_full_identity(predicted, e
     assert metric.piece_confusion_matrix().sum()==63
     metric.reset()
     assert metric.piece_type_unclear_counts == []
+
+
+@pytest.mark.parametrize("turn", range(4))
+def test_four_rotation_endtoend_geometry_map_and_reset(turn):
+    metric = make_metric()
+    scores, coords, point_scores = raw_outputs(pieces=[(3, .9, "e4"), (1, .8, "a1")])
+    r = np.linalg.matrix_power(np.array([[0, -1, 8], [1, 0, 0], [0, 0, 1]]), turn)
+    turned = (np.column_stack((BOARD_COORDS, np.ones(9))) @ r.T)[:, :2]
+    coords[0] = to_pixels(turned)
+    update(metric, (scores, coords, point_scores), [(3, "e4"), (1, "a1")])
+    result = metric.compute()
+    assert result["Piece_EndToEnd_Four_Rotation_Incorrect_Squares"] == 0
+    assert result["Piece_EndToEnd_Four_Rotation_mAP"] == pytest.approx(1)
+    if turn % 2:
+        assert result["Piece_EndToEnd_Relaxed_Incorrect_Squares"] > 0
+    metric.reset()
+    assert metric.piece_end_to_end_four_rotation_frames == []
+    assert metric.compute()["Piece_EndToEnd_Four_Rotation_mAP"] == -1
+
+
+def test_endtoend_map_keeps_missing_boards_and_unknown_type_masks():
+    from super_gradients.training.metrics.chess_piece_metrics import square_piece_average_precision
+    # One hit, one board failure; an unknown-type square cannot count as a type error.
+    frames = [({0: (3, .9), 1: (5, 1)}, {0: 3, 1: 1}, {1}), ({}, {0: 3}, set())]
+    score, aps = square_piece_average_precision(frames)
+    assert score == pytest.approx(51 / 101)
+    assert sum(ap >= 0 for ap in aps.values()) == 1

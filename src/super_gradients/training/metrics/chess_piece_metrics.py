@@ -30,7 +30,7 @@ def app_homography(src: np.ndarray, dst: np.ndarray) -> Optional[np.ndarray]:
     The app feeds keypoints normalized to [0, 1] by the model input size; because this DLT is not
     scale invariant, callers must normalize the same way to get the same matrix.
     """
-    if len(src) < 4 or len(src) != len(dst):
+    if len(src) < 4 or len(src) != len(dst) or not np.isfinite(src).all() or not np.isfinite(dst).all():
         return None
     rows = []
     for (x, y), (u, v) in zip(src.astype(np.float32), dst.astype(np.float32)):
@@ -86,6 +86,8 @@ def app_square_readings(
     board_keypoint_threshold: float = 0.2,
     piece_confidence_threshold: Optional[float] = None,
     objectness: Optional[np.ndarray] = None,
+    board_log_uncertainty: Optional[np.ndarray] = None,
+    board_ranking_beta: float = 1.0,
 ) -> Dict[int, Tuple[int, float]]:
     """One frame as the app reads it: {square: (piece class, confidence)}.
 
@@ -93,7 +95,7 @@ def app_square_readings(
     keypoints [A, 9, 2] and keypoint scores [A, 9]. An empty result means the app would have
     no board state for this frame (no board, fewer than four landmarks, or no pieces on it).
     """
-    homography = app_board_homography(class_scores, pose_coords, pose_scores, image_size, confidence_threshold, board_keypoint_threshold)
+    homography = app_board_homography(class_scores, pose_coords, pose_scores, image_size, confidence_threshold, board_keypoint_threshold, board_log_uncertainty, board_ranking_beta)
     if homography is None:
         return {}
     return square_readings(
@@ -113,14 +115,47 @@ def app_board_homography(
     image_size: Tuple[int, int],
     confidence_threshold: float = 0.05,
     board_keypoint_threshold: float = 0.2,
+    board_log_uncertainty: Optional[np.ndarray] = None,
+    board_ranking_beta: float = 1.0,
 ) -> Optional[np.ndarray]:
-    """The app's board geometry: its most confident board, fitted from landmarks above the keypoint cutoff."""
-    board_scores = class_scores[:, BOARD_CLASS_ID]
-    boards = np.flatnonzero(board_scores >= confidence_threshold)
-    if len(boards) == 0:
+    """Shared selection and normalized-image DLT; no board confidence cutoff.
+
+    confidence_threshold remains accepted for old callers, but applies only to
+    pieces in app_square_readings. Legacy models lack uncertainty and rank by
+    confidence. New models must supply their eighth output.
+    """
+    valid = np.isfinite(pose_coords).all(axis=(1, 2)) & np.isfinite(pose_scores).all(axis=1)
+    valid &= ((pose_scores >= 0) & (pose_scores <= 1)).all(axis=1)
+    best = select_board_index(np.where(valid, class_scores[:, BOARD_CLASS_ID], 0), board_log_uncertainty, board_ranking_beta)
+    if best is None:
         return None
-    best = boards[np.argmax(board_scores[boards])]
     return _board_homography(pose_coords[best], pose_scores[best] >= board_keypoint_threshold, image_size)
+
+
+def validate_board_ranking_beta(beta):
+    if isinstance(beta, bool) or not isinstance(beta, (int, float)) or not np.isfinite(beta) or beta < 0:
+        raise ValueError("board_ranking_beta must be finite and nonnegative")
+    return float(beta)
+
+
+def board_ranking_scores(confidence, log_uncertainty=None, beta=1.0):
+    beta = validate_board_ranking_beta(beta)
+    confidence = np.asarray(confidence, dtype=np.float32)
+    valid = np.isfinite(confidence) & (confidence > 0) & (confidence <= 1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        scores = np.log(confidence)
+    if log_uncertainty is not None:
+        uncertainty = np.asarray(log_uncertainty, dtype=np.float32).reshape(confidence.shape)
+        valid &= np.isfinite(uncertainty)
+        scores = scores - np.float32(beta) * uncertainty
+    return np.where(valid, scores, -np.inf)
+
+
+def select_board_index(confidence, log_uncertainty=None, beta=1.0):
+    scores = board_ranking_scores(confidence, log_uncertainty, beta)
+    if not np.isfinite(scores).any():
+        return None
+    return int(np.argmax(scores))  # Stable: first candidate wins exact ties.
 
 
 def board_rotated_180(predicted: Optional[np.ndarray], annotated: np.ndarray) -> bool:
@@ -143,6 +178,59 @@ def rotate_readings_180(readings: Dict[int, Tuple[int, float]]) -> Dict[int, Tup
     """The same readings on a board turned 180 degrees: a1 <-> h8, square index s -> 63 - s."""
     return {63 - square: reading for square, reading in readings.items()}
 
+
+
+def board_rotation_turns(predicted, annotated):
+    """Best whole-board quarter-turn by geometry only; ties prefer 0 then 180."""
+    if predicted is None:
+        return 0
+    try:
+        with np.errstate(all="ignore"):
+            points = apply_homography(BOARD_COORDS, np.linalg.inv(annotated).astype(np.float32))
+            read = apply_homography(points, predicted)
+        if not np.isfinite(read).all():
+            return 0
+    except np.linalg.LinAlgError:
+        return 0
+    readings = {0: read, 2: 8 - read,
+                1: np.column_stack((8 - read[:, 1], read[:, 0])),
+                3: np.column_stack((read[:, 1], 8 - read[:, 0]))}
+    return min((0, 2, 1, 3), key=lambda t: np.abs(readings[t] - BOARD_COORDS).max())
+
+
+def rotate_readings(readings, turns):
+    """Rotate chess square indices together, preserving each identity and score."""
+    result = {}
+    for square, value in readings.items():
+        file, row = square % 8, square // 8
+        for _ in range(turns % 4):
+            file, row = 7 - row, file
+        result[row * 8 + file] = value
+    return result
+
+
+def square_piece_average_precision(frames, recall_thresholds=None):
+    """101-point per-class AP for cached square winners, including board misses.
+
+    Frames contain integer class IDs and any hashable square keys. Unknown-type
+    squares are excluded from type AP; absent classes are excluded from the mean.
+    """
+    if recall_thresholds is None:
+        recall_thresholds = np.linspace(0, 1, 101, dtype=np.float32)
+    entries = [[] for _ in range(12)]
+    for frame in frames:
+        readings, truth = frame[:2]
+        unclear = frame[2] if len(frame) > 2 else ()
+        matches, _ = match_squares(readings, truth, unclear)
+        for cls, entry in matches.items():
+            entries[cls].append(entry)
+    aps = {}
+    for name, rows in zip(PIECE_NAMES, entries):
+        matched = np.concatenate([row[0] for row in rows]) if rows else np.zeros(0, dtype=bool)
+        scores = np.concatenate([row[1] for row in rows]) if rows else np.zeros(0)
+        aps[name] = piece_average_precision(matched, scores, sum(row[2] for row in rows), recall_thresholds)
+    present = [ap for ap in aps.values() if ap >= 0]
+    return (float(np.mean(present)) if present else -1.0), aps
 
 def square_readings(class_scores, pose_coords, homography, image_size, confidence_threshold=0.0, objectness=None):
     """Highest-scoring piece per square in the supplied geometry; no class-aware matching.
@@ -269,6 +357,46 @@ def tune_piece_threshold(frames):
         errors += sum(delta for _, delta in group)
         if errors < best_errors:
             best_errors, best_threshold = errors, score
+    return float(best_errors / len(frames)), float(best_threshold)
+
+
+def tune_piece_threshold_orientations(frames):
+    """Oracle diagnostic: optimize threshold with one alternative board per frame.
+
+    Each frame is (alternative_readings, truth, type_unclear), where alternatives
+    are complete whole-board rotations already restricted to a fixed truth mask.
+    Minimize the same incorrect-square objective as tune_piece_threshold, but take
+    the best alternative per image at each global threshold. This uses truth to
+    select orientation and is NOT geometry-based evaluation or an inference rule.
+    Inclusive acceptance, tied score batches and highest-threshold ties are unchanged.
+    """
+    if not frames:
+        return -1.0, -1.0
+    errors, events = [], []
+    for frame_index, (alternatives, truth, unclear) in enumerate(frames):
+        if not alternatives:
+            raise ValueError("An orientation diagnostic requires at least one alternative")
+        errors.append([len(truth)] * len(alternatives))
+        for turn, readings in enumerate(alternatives):
+            for square, (cls, score) in readings.items():
+                if not np.isfinite(score) or not 0 <= score <= 1:
+                    raise ValueError("Piece scores must be finite and in [0, 1]")
+                delta = -1 if piece_label_matches(truth.get(square), cls, square in unclear) else int(square not in truth)
+                events.append((score, frame_index, turn, delta))
+    total = sum(min(row) for row in errors)
+    best_errors, best_threshold = float("inf"), 1.0
+    if not events or max(event[0] for event in events) < 1:
+        best_errors = total
+    events.sort(reverse=True)
+    for score, group in groupby(events, key=lambda event: event[0]):
+        affected = {}
+        for _, frame_index, turn, delta in group:
+            if frame_index not in affected:
+                affected[frame_index] = min(errors[frame_index])
+            errors[frame_index][turn] += delta
+        total += sum(min(errors[index]) - previous for index, previous in affected.items())
+        if total < best_errors:
+            best_errors, best_threshold = total, score
     return float(best_errors / len(frames)), float(best_threshold)
 
 

@@ -18,6 +18,9 @@ from super_gradients.training.metrics.chess_piece_metrics import (
     annotated_board_homography,
     app_board_homography,
     board_rotated_180,
+    board_rotation_turns,
+    rotate_readings,
+    square_piece_average_precision,
     rotate_readings_180,
     annotated_squares,
     app_square_readings,
@@ -74,6 +77,7 @@ class ChessPoseEstimationMetrics(Metric):
         piece_board_keypoint_threshold: float = 0.2,
         piece_image_size: Tuple[int, int] = (640, 480),
         piece_score_mode: str = "objectness",
+        board_ranking_beta: float = 1.0,
     ):
         """
         Compute the AP & AR metrics for pose estimation. By default, this class returns only AP and AR values.
@@ -132,6 +136,11 @@ class ChessPoseEstimationMetrics(Metric):
         self.max_objects_per_image = max_objects_per_image
         self.stats_names = ["AP", "AR"]
         self.board_class_id = board_class_id
+        from super_gradients.training.metrics.chess_piece_metrics import validate_board_ranking_beta
+
+        self.board_ranking_beta = validate_board_ranking_beta(board_ranking_beta)
+        if getattr(post_prediction_callback, "board_ranking_beta", 1.0) != self.board_ranking_beta:
+            raise ValueError("Board and piece metric ranking policies must agree")
         if not np.isfinite(board_max_square_error) or board_max_square_error <= 0:
             raise ValueError("board_max_square_error must be a finite positive number of squares")
         if not np.isfinite(board_keypoint_confidence_threshold) or not 0 <= board_keypoint_confidence_threshold <= 1:
@@ -164,7 +173,7 @@ class ChessPoseEstimationMetrics(Metric):
             self.iou_thresholds_to_report = None
 
         if board_class_id is not None:
-            self.stats_names += ["Board_AP", "Board_AR", "Board_Relaxed_AP", "Board_Relaxed_AR"]
+            self.stats_names += ["Board_AP", "Board_AR", "Board_Relaxed_AP", "Board_Relaxed_AR", "Board_Four_Rotation_AP", "Board_Four_Rotation_AR"]
         self.piece_metrics = piece_metrics
         self.piece_confidence_threshold = piece_confidence_threshold
         self.piece_board_keypoint_threshold = piece_board_keypoint_threshold
@@ -177,6 +186,7 @@ class ChessPoseEstimationMetrics(Metric):
                 raise ValueError("Piece metrics require the nine chess board reference points")
             self.stats_names += ["Piece_mAP", "Piece_Color_Accuracy", "Piece_EndToEnd_Incorrect_Squares", "Piece_EndToEnd_Threshold"]
             self.stats_names += ["Piece_EndToEnd_Relaxed_Incorrect_Squares", "Piece_EndToEnd_Relaxed_Threshold"]
+            self.stats_names += ["Piece_EndToEnd_Four_Rotation_Incorrect_Squares", "Piece_EndToEnd_Four_Rotation_Threshold", "Piece_EndToEnd_Four_Rotation_mAP"]
             self.stats_names += [f"Piece_AP/{name}" for name in PIECE_NAMES]
             self.stats_names += ["Piece_Type_Unclear_Count", "Piece_EndToEnd_FullIdentity_Incorrect_Squares", "Piece_EndToEnd_FullIdentity_Threshold", "Piece_EndToEnd_Relaxed_FullIdentity_Incorrect_Squares", "Piece_EndToEnd_Relaxed_FullIdentity_Threshold"]
 
@@ -187,6 +197,8 @@ class ChessPoseEstimationMetrics(Metric):
             self.greater_component_is_better["Piece_EndToEnd_Threshold"] = False
             self.greater_component_is_better["Piece_EndToEnd_Relaxed_Incorrect_Squares"] = False
             self.greater_component_is_better["Piece_EndToEnd_Relaxed_Threshold"] = False
+            self.greater_component_is_better["Piece_EndToEnd_Four_Rotation_Incorrect_Squares"] = False
+            self.greater_component_is_better["Piece_EndToEnd_Four_Rotation_Threshold"] = False
             for name in self.stats_names:
                 if "FullIdentity" in name or name == "Piece_Type_Unclear_Count":
                     self.greater_component_is_better[name] = False
@@ -216,12 +228,14 @@ class ChessPoseEstimationMetrics(Metric):
         self.add_state("predictions", default=[], dist_reduce_fx=None)
         self.add_state("board_predictions", default=[], dist_reduce_fx=None)
         self.add_state("board_relaxed_predictions", default=[], dist_reduce_fx=None)
+        self.add_state("board_four_rotation_predictions", default=[], dist_reduce_fx=None)
         self.add_state("piece_predictions", default=[], dist_reduce_fx=None)
         self.add_state("piece_confusions", default=[], dist_reduce_fx=None)
         self.add_state("piece_color_counts", default=[], dist_reduce_fx=None)
         self.add_state("piece_type_unclear_counts", default=[], dist_reduce_fx=None)
         self.add_state("piece_end_to_end_frames", default=[], dist_reduce_fx=None)
         self.add_state("piece_end_to_end_relaxed_frames", default=[], dist_reduce_fx=None)
+        self.add_state("piece_end_to_end_four_rotation_frames", default=[], dist_reduce_fx=None)
 
     @torch.no_grad()
     def update(
@@ -263,6 +277,7 @@ class ChessPoseEstimationMetrics(Metric):
         :param gt_samples:  List of ground-truth samples
 
         """
+        self._app_board_policy = len(preds[0]) == 8
         if self.piece_metrics:
             if gt_samples is None:
                 raise ValueError("Piece metrics need ground truth passed as gt_samples")
@@ -280,7 +295,7 @@ class ChessPoseEstimationMetrics(Metric):
         Images whose annotation has no usable board cannot place their pieces, so they are left out.
         """
         class_scores, pose_coords, pose_scores = (x.detach().float().cpu().numpy() for x in preds[0][1:4])
-        objectness = preds[0][4].detach().float().cpu().numpy() if len(preds[0]) == 7 else None
+        objectness = preds[0][4].detach().float().cpu().numpy() if len(preds[0]) in (7, 8) else None
         if self.piece_score_mode != "objectness":
             if objectness is None:
                 raise ValueError("Piece score products require separate objectness/type/color outputs")
@@ -290,6 +305,7 @@ class ChessPoseEstimationMetrics(Metric):
             if self.piece_score_mode == "objectness_type_color":
                 colors = preds[0][6].detach().float().cpu().numpy()
                 objectness = objectness * colors.max(axis=-1, keepdims=True)
+        uncertainty = preds[0][7].detach().float().cpu().numpy() if len(preds[0]) == 8 else None
         for i, sample in enumerate(gt_samples):
             joints, labels = np.asarray(sample.joints), np.asarray(sample.labels).reshape(-1)
             homography = annotated_board_homography(joints, labels, self.piece_image_size)
@@ -319,14 +335,20 @@ class ChessPoseEstimationMetrics(Metric):
                 board_keypoint_threshold=self.piece_board_keypoint_threshold,
                 piece_confidence_threshold=0.0,
                 objectness=None if objectness is None else objectness[i],
+                board_log_uncertainty=None if uncertainty is None else uncertainty[i],
+                board_ranking_beta=self.board_ranking_beta,
             )
             self.piece_end_to_end_frames.append((app_readings, truth, unclear))
             # Relaxed: a board read turned 180 degrees, judged by its geometry, has its squares turned back.
             predicted = app_board_homography(
-                class_scores[i], pose_coords[i], pose_scores[i], self.piece_image_size, self.piece_confidence_threshold, self.piece_board_keypoint_threshold
+                class_scores[i], pose_coords[i], pose_scores[i], self.piece_image_size, self.piece_confidence_threshold, self.piece_board_keypoint_threshold,
+                None if uncertainty is None else uncertainty[i],
+                self.board_ranking_beta,
             )
             relaxed = rotate_readings_180(app_readings) if board_rotated_180(predicted, homography) else app_readings
             self.piece_end_to_end_relaxed_frames.append((relaxed, truth, unclear))
+            four = rotate_readings(app_readings, board_rotation_turns(predicted, homography))
+            self.piece_end_to_end_four_rotation_frames.append((four, truth, unclear))
             fixed_readings = {s: reading for s, reading in app_readings.items() if reading[1] >= self.piece_confidence_threshold}
             _, confusion = match_squares(fixed_readings, truth, unclear)
             self.piece_confusions.append(confusion)
@@ -515,7 +537,7 @@ class ChessPoseEstimationMetrics(Metric):
             # Keep the original OKS records above for overall AP/AR. Board-only
             # metrics have their own matches at one geometric tolerance.
             if self.board_class_id is not None and int(class_id) == self.board_class_id:
-                board_mr, relaxed_mr = compute_board_homography_matching(
+                board_mr, relaxed_mr, four_rotation_mr = compute_board_homography_matching(
                     predicted_poses[cls_pred_mask],
                     predicted_scores[cls_pred_mask],
                     targets=targets,
@@ -523,9 +545,11 @@ class ChessPoseEstimationMetrics(Metric):
                     tolerance=self.board_max_square_error,
                     top_k=self.max_objects_per_image,
                     predicted_pose_scores=predicted_pose_scores[cls_pred_mask] if predicted_pose_scores is not None else None,
-                    keypoint_confidence_threshold=self.board_keypoint_confidence_threshold,
+                    keypoint_confidence_threshold=0.2 if getattr(self, "_app_board_policy", False) else self.board_keypoint_confidence_threshold,
+                    app_image_size=self.piece_image_size if getattr(self, "_app_board_policy", False) else None,
+                    include_four_rotations=True,
                 )
-                for state, result in ((self.board_predictions, board_mr), (self.board_relaxed_predictions, relaxed_mr)):
+                for state, result in ((self.board_predictions, board_mr), (self.board_relaxed_predictions, relaxed_mr), (self.board_four_rotation_predictions, four_rotation_mr)):
                     state.append((int(class_id), result.preds_matched, result.preds_to_ignore, result.preds_scores, int(result.num_targets)))
 
     def _sync_dist(self, dist_sync_fn=None, process_group=None):
@@ -546,12 +570,14 @@ class ChessPoseEstimationMetrics(Metric):
                 "predictions",
                 "board_predictions",
                 "board_relaxed_predictions",
+                "board_four_rotation_predictions",
                 "piece_predictions",
                 "piece_confusions",
                 "piece_color_counts",
                 "piece_type_unclear_counts",
                 "piece_end_to_end_frames",
                 "piece_end_to_end_relaxed_frames",
+                "piece_end_to_end_four_rotation_frames",
             ):
                 gathered_state_dicts = [None] * self.world_size
                 torch.distributed.all_gather_object(gathered_state_dicts, getattr(self, state_name))
@@ -634,6 +660,9 @@ class ChessPoseEstimationMetrics(Metric):
             relaxed_precision, relaxed_recall, _ = self._aggregate(self.board_relaxed_predictions, num_thresholds=1)
             metrics["Board_Relaxed_AP"] = summarize(relaxed_precision)
             metrics["Board_Relaxed_AR"] = summarize(relaxed_recall)
+            four_precision, four_recall, _ = self._aggregate(self.board_four_rotation_predictions, num_thresholds=1)
+            metrics["Board_Four_Rotation_AP"] = summarize(four_precision)
+            metrics["Board_Four_Rotation_AR"] = summarize(four_recall)
 
         if self.piece_metrics:
             aps = []
@@ -653,6 +682,10 @@ class ChessPoseEstimationMetrics(Metric):
             errors, threshold = tune_piece_threshold(self.piece_end_to_end_relaxed_frames)
             metrics["Piece_EndToEnd_Relaxed_Incorrect_Squares"] = errors
             metrics["Piece_EndToEnd_Relaxed_Threshold"] = threshold
+            errors, threshold = tune_piece_threshold(self.piece_end_to_end_four_rotation_frames)
+            metrics["Piece_EndToEnd_Four_Rotation_Incorrect_Squares"] = errors
+            metrics["Piece_EndToEnd_Four_Rotation_Threshold"] = threshold
+            metrics["Piece_EndToEnd_Four_Rotation_mAP"] = square_piece_average_precision(self.piece_end_to_end_four_rotation_frames, self.recall_thresholds.cpu().numpy())[0]
             metrics["Piece_Type_Unclear_Count"] = sum(self.piece_type_unclear_counts)
             for label, frames in (("", self.piece_end_to_end_frames), ("Relaxed_", self.piece_end_to_end_relaxed_frames)):
                 full_errors, full_threshold = tune_piece_threshold([frame[:2] for frame in frames])

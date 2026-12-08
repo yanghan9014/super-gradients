@@ -56,6 +56,7 @@ class ChessPoseEstimationDataset(AbstractPoseEstimationDataset):
         load_size: Optional[Tuple[int, int]] = None,
         piece_box_squares: Optional[float] = None,
         board_class_id: int = 12,
+        verify_starting_positions: bool = False,
     ):
         """
 
@@ -117,6 +118,10 @@ class ChessPoseEstimationDataset(AbstractPoseEstimationDataset):
         self.include_empty_samples = include_empty_samples
         self.transforms.preserve_out_of_frame_board_annotations = preserve_out_of_frame_board_annotations
         self.board_piece_counts = [_count_on_board_pieces(ann, board_class_id) for ann in self.annotations]
+        self.board_verified_start = (
+            [_verified_starting_boards(ann, board_class_id) for ann in self.annotations]
+            if verify_starting_positions else None
+        )
 
     def __len__(self):
         if self.include_empty_samples:
@@ -166,6 +171,7 @@ class ChessPoseEstimationDataset(AbstractPoseEstimationDataset):
             image=orig_image, mask=mask, joints=gt_joints, areas=gt_areas, labels=gt_class_id, bboxes_xywh=gt_bboxes_xywh,
             additional_samples=None, board_piece_counts=self.board_piece_counts[index].copy(),
             type_unclear=ann.ann_type_unclear.copy() if ann.ann_type_unclear is not None else np.zeros(len(gt_class_id), dtype=bool),
+            board_verified_start=None if self.board_verified_start is None else self.board_verified_start[index].copy(),
         )
 
     def _read_image(self, ann) -> Tuple[np.ndarray, Tuple[float, float]]:
@@ -237,6 +243,55 @@ class ChessPoseEstimationDataset(AbstractPoseEstimationDataset):
             keypoint_colors=self.keypoint_colors,
         )
         return params
+
+
+def _verified_starting_boards(ann, board_class_id: int = 12) -> np.ndarray:
+    """Verify the full standard starting arrangement in original annotation space.
+
+    A piece count alone never verifies orientation. Require a coherent annotated
+    homography and exactly the expected 32 distinct squares, colors and clear
+    types. Missing/uncertain piece locations or ambiguous multiple boards cannot
+    establish a start. Known captured pieces outside the board are ignored.
+    This metadata does not relabel or modify the frozen annotations.
+    """
+    from super_gradients.training.metrics.board_homography_metrics import BOARD_REFERENCE_POINTS, _fit_homography, _project
+
+    labels = np.asarray(ann.ann_class_labels).reshape(-1)
+    verified = np.zeros(len(labels), dtype=bool)
+    boards = np.flatnonzero(labels == board_class_id)
+    if len(boards) != 1:
+        return verified
+    landmarks = ann.ann_keypoints[boards[0]]
+    usable = (landmarks[:, 2] > 0) & np.isfinite(landmarks[:, :2]).all(axis=-1)
+    homography = _fit_homography(landmarks[:, :2], usable, method=0)
+    if homography is None:
+        return verified
+    fitted = _project(landmarks[usable, :2], homography)
+    if fitted is None or np.max(np.abs(fitted - BOARD_REFERENCE_POINTS[usable])) > 0.25:
+        return verified
+    pieces = np.flatnonzero(labels != board_class_id)
+    points = ann.ann_keypoints[pieces, 0]
+    if len(pieces) < 32 or not ((points[:, 2] > 0) & np.isfinite(points[:, :2]).all(axis=-1)).all():
+        return verified
+    centres = _project(points[:, :2], homography)
+    if centres is None:
+        return verified
+    inside = ((centres >= 0) & (centres < 8)).all(axis=-1)
+    pieces = pieces[inside]
+    if len(pieces) != 32:
+        return verified
+    unclear = getattr(ann, "ann_type_unclear", None)
+    if unclear is not None and np.asarray(unclear)[pieces].any():
+        return verified
+    cells = np.floor(centres[inside]).astype(int)
+    # Class order BKNPQRbknpqr; board y=0 is rank 8.
+    expected = {}
+    for row, classes in ((0, [11, 8, 6, 10, 7, 6, 8, 11]), (1, [9] * 8),
+                         (6, [3] * 8), (7, [5, 2, 0, 4, 1, 0, 2, 5])):
+        expected.update({(file, row): label for file, label in enumerate(classes)})
+    actual = {(int(file), int(row)): int(label) for (file, row), label in zip(cells, labels[pieces])}
+    verified[boards[0]] = len(actual) == 32 and actual == expected
+    return verified
 
 
 def _count_on_board_pieces(ann, board_class_id: int) -> np.ndarray:

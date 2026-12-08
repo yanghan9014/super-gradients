@@ -31,6 +31,7 @@ class ChessYoloNASPosePostPredictionCallback(AbstractPoseEstimationPostPredictio
         post_nms_max_predictions: int,
         piece_kp_threshold: float = 0.0,
         board_score_top_k: int = 5,
+        board_ranking_beta: float = 1.0,
     ):
         """
         :param pose_confidence_threshold: Detection confidence threshold
@@ -50,6 +51,9 @@ class ChessYoloNASPosePostPredictionCallback(AbstractPoseEstimationPostPredictio
         self.post_nms_max_predictions = post_nms_max_predictions
         self.piece_kp_threshold = piece_kp_threshold
         self.board_score_top_k = board_score_top_k
+        from super_gradients.training.metrics.chess_piece_metrics import validate_board_ranking_beta
+
+        self.board_ranking_beta = validate_board_ranking_beta(board_ranking_beta)
 
     @torch.no_grad()
     def __call__(self, outputs: Tuple[Tuple[Tensor, Tensor, Tensor, Tensor], ...]) -> List[ChessPoseEstimationPredictions]:
@@ -64,7 +68,7 @@ class ChessYoloNASPosePostPredictionCallback(AbstractPoseEstimationPostPredictio
         decoded_predictions: List[ChessPoseEstimationPredictions] = []
         for pred_values in zip(*predictions):
             pred_bboxes_xyxy, pred_bboxes_conf, pred_pose_coords, pred_pose_scores = pred_values[:4]
-            separate = pred_values[4:] if len(pred_values) == 7 else None
+            separate = pred_values[4:7] if len(pred_values) in (7, 8) else None
             # pred_bboxes_xyxy  [Anchors, 4] in XYXY format
             # pred_bboxes_conf  [Anchors, NumClasses] confidence scores [0..1]
             # pred_pose_coords  [Anchors, NumJoints, 2] in (x,y) format
@@ -80,7 +84,12 @@ class ChessYoloNASPosePostPredictionCallback(AbstractPoseEstimationPostPredictio
 
             # Board predictions: class 12
             board_conf = pred_bboxes_conf[:, BOARD_CLASS_ID]
+            uncertainty = pred_values[7].flatten() if len(pred_values) == 8 else None
             board_mask = board_conf >= self.pose_confidence_threshold
+            if uncertainty is not None:
+                board_mask = torch.isfinite(board_conf) & (board_conf > 0) & (board_conf <= 1) & torch.isfinite(uncertainty)
+                board_mask &= torch.isfinite(pred_bboxes_xyxy).all(-1) & torch.isfinite(pred_pose_coords).all(dim=(-1, -2))
+                board_mask &= torch.isfinite(pred_pose_scores).all(-1) & ((pred_pose_scores >= 0) & (pred_pose_scores <= 1)).all(-1)
 
             # ---- Process pieces (classes 0-11): standard NMS ----
             piece_final = self._process_pieces(
@@ -101,6 +110,7 @@ class ChessYoloNASPosePostPredictionCallback(AbstractPoseEstimationPostPredictio
                 pred_bboxes_xyxy[board_mask],
                 pred_pose_coords[board_mask],
                 pred_pose_scores[board_mask],
+                None if uncertainty is None else uncertainty[board_mask],
             )
 
             # ---- Combine: board first, then pieces ----
@@ -193,7 +203,7 @@ class ChessYoloNASPosePostPredictionCallback(AbstractPoseEstimationPostPredictio
             "bboxes": bboxes_xyxy[nms_idx],         # [M, 4]
         }
 
-    def _process_board(self, cls_conf, cls_label, bboxes_conf, bboxes_xyxy, pose_coords, pose_scores):
+    def _process_board(self, cls_conf, cls_label, bboxes_conf, bboxes_xyxy, pose_coords, pose_scores, log_uncertainty=None):
         """Take the best board detection using a combined confidence and keypoint score. Returns dict or None."""
         if cls_conf.numel() == 0:
             return None
@@ -207,6 +217,8 @@ class ChessYoloNASPosePostPredictionCallback(AbstractPoseEstimationPostPredictio
             board_kpt_score = pose_scores.new_ones(pose_scores.shape[0])
             
         board_score = cls_conf * board_kpt_score
+        if log_uncertainty is not None:
+            board_score = cls_conf.log() - self.board_ranking_beta * log_uncertainty
         best_idx = torch.argmax(board_score)
 
         return {

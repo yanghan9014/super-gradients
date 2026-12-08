@@ -91,7 +91,9 @@ def compute_board_homography_matching(
     top_k: int,
     predicted_pose_scores: Optional[Tensor] = None,
     keypoint_confidence_threshold: float = 0.7,
-) -> Tuple[ImageKeypointMatchingResult, ImageKeypointMatchingResult]:
+    include_four_rotations: bool = False,
+    app_image_size: Optional[Tuple[int, int]] = None,
+) -> Tuple[ImageKeypointMatchingResult, ...]:
     """Return strict and 180-degree-relaxed board matches at one geometric cutoff.
 
     Fit image-to-board homographies, then transform the SAME annotation reference
@@ -104,6 +106,9 @@ def compute_board_homography_matching(
     cannot produce a match. Such targets remain in the recall denominator.
     Predicted keypoint scores select fitting points as in ChessVision inference;
     when omitted, all finite predicted points are used.
+    Opting into include_four_rotations appends a third result allowing all four
+    whole-board rotations. Reflections and independent per-point rotations are
+    never allowed. The default two-result API and its values are unchanged.
     """
     indices = torch.argsort(predicted_scores, descending=True, stable=True)[:top_k]
     scores = predicted_scores[indices].detach().cpu()
@@ -115,9 +120,16 @@ def compute_board_homography_matching(
         point_scores = predicted_pose_scores[indices].detach().cpu().numpy()
         usable_predictions = np.isfinite(point_scores) & (point_scores >= keypoint_confidence_threshold)
 
-    homographies = [_fit_homography(points, usable, cv2.RANSAC) for points, usable in zip(poses, usable_predictions)]
+    if app_image_size is None:
+        homographies = [_fit_homography(points, usable, cv2.RANSAC) for points, usable in zip(poses, usable_predictions)]
+    else:
+        from .chess_piece_metrics import _board_homography
+        normalization = np.diag([1 / app_image_size[0], 1 / app_image_size[1], 1])
+        normalized = [_board_homography(p.astype(np.float32), u, app_image_size) for p, u in zip(poses, usable_predictions)]
+        homographies = [None if h is None else h @ normalization for h in normalized]
     strict_errors = np.full((len(poses), len(targets_np)), np.inf)
     relaxed_errors = np.full_like(strict_errors, np.inf)
+    four_rotation_errors = np.full_like(strict_errors, np.inf)
     for target_index, (points, visible) in enumerate(zip(targets_np, visibility)):
         reference = _annotation_reference(points, visible)
         if reference is None:
@@ -133,5 +145,11 @@ def compute_board_homography_matching(
             flipped_error = np.abs((8.0 - predicted_coords) - reference_coords).max()
             strict_errors[pred_index, target_index] = strict_error
             relaxed_errors[pred_index, target_index] = min(strict_error, flipped_error)
+            if include_four_rotations:
+                quarter_turn = np.column_stack((8.0 - predicted_coords[:, 1], predicted_coords[:, 0]))
+                quarter_error = np.abs(quarter_turn - reference_coords).max()
+                three_quarter_error = np.abs((8.0 - quarter_turn) - reference_coords).max()
+                four_rotation_errors[pred_index, target_index] = min(strict_error, flipped_error, quarter_error, three_quarter_error)
 
-    return _match_errors(strict_errors, scores, tolerance), _match_errors(relaxed_errors, scores, tolerance)
+    results = (_match_errors(strict_errors, scores, tolerance), _match_errors(relaxed_errors, scores, tolerance))
+    return results + (_match_errors(four_rotation_errors, scores, tolerance),) if include_four_rotations else results
